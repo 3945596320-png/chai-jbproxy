@@ -1328,8 +1328,157 @@ def chat_to_responses(chat, model_name, effort="low", tools=None):
 
 # ------------------------------------------------------------------ HTTP handler
 
+# ------------------------------------------------------------------ runtime stats (/stats)
+# 管理后台「服务器仪表盘」用：各代理实例的 CPU / 内存 / 磁盘 / 请求量 / 运行时间
+_PROC_START = time.time()
+_STATS_LOCK = threading.Lock()
+_STATS = {"total": 0, "active": 0, "errors": 0, "status": {}, "latencies": [], "recent": []}
+_CPU_SNAP = {"wall": None, "proc": None}
+_SKIP_STAT_PATHS = ("/stats", "/health", "/healthz")
+
+
+def _stats_record(method, path, status, ms):
+    p = (path or "").split("?")[0].rstrip("/") or "/"
+    if p in _SKIP_STAT_PATHS:
+        return
+    with _STATS_LOCK:
+        _STATS["total"] += 1
+        if status >= 500:
+            _STATS["errors"] += 1
+        k = str(status)
+        _STATS["status"][k] = _STATS["status"].get(k, 0) + 1
+        lat = _STATS["latencies"]
+        lat.append(ms)
+        if len(lat) > 200:
+            del lat[:len(lat) - 200]
+        rec = _STATS["recent"]
+        rec.insert(0, {"at": int(time.time() * 1000), "method": method or "",
+                       "path": path or "", "status": status, "ms": round(ms, 1)})
+        if len(rec) > 20:
+            del rec[20:]
+
+
+def _read_num(path):
+    try:
+        with open(path, "r") as f:
+            raw = f.read().strip()
+        n = int(raw)
+        return n if n < (1 << 62) else 0
+    except Exception:
+        return 0
+
+
+def _proc_mem():
+    rss = 0
+    try:
+        with open("/proc/self/status", "r") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    rss = int(line.split()[1]) * 1024
+                    break
+    except Exception:
+        pass
+    cg_now = _read_num("/sys/fs/cgroup/memory.current")
+    cg_max = _read_num("/sys/fs/cgroup/memory.max")
+    if not cg_max:
+        cg_max = _read_num("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    try:
+        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except Exception:
+        total = 0
+    if not cg_max or (total and cg_max > total * 4):
+        cg_max = total
+    used = cg_now or rss
+    return {"rss": rss, "heapUsed": rss, "heapTotal": rss,
+            "cgroupUsed": used, "cgroupLimit": cg_max,
+            "cgroupPct": round(used * 100.0 / cg_max, 1) if cg_max else 0,
+            "systemTotal": total, "systemFree": 0}
+
+
+def _cpu_percent():
+    """进程 CPU 占用（%）：两次 /stats 之间的平均值，最高记 100%。"""
+    now_wall = time.time()
+    now_proc = time.process_time()
+    prev = _CPU_SNAP
+    _CPU_SNAP["wall"], _CPU_SNAP["proc"] = now_wall, now_proc
+    if not prev["wall"]:
+        return 0.0
+    dw = max(0.001, now_wall - prev["wall"])
+    dp = max(0.0, now_proc - prev["proc"])
+    return round(min(100.0, 100.0 * dp / dw), 1)
+
+
+def build_stats():
+    mem = _proc_mem()
+    try:
+        load = os.getloadavg()
+    except Exception:
+        load = (0.0, 0.0, 0.0)
+    disk = {"total": 0, "used": 0, "free": 0, "usedPct": 0}
+    try:
+        st = os.statvfs("/")
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bavail * st.f_frsize
+        disk = {"total": total, "used": total - free, "free": free,
+                "usedPct": round((1 - free / total) * 100.0, 1) if total else 0}
+    except Exception:
+        pass
+    with _STATS_LOCK:
+        lats = sorted(_STATS["latencies"])
+        avg = round(sum(lats) / len(lats), 1) if lats else 0.0
+        p95 = lats[min(len(lats) - 1, int(len(lats) * 0.95))] if lats else 0.0
+        stats = {
+            "total": _STATS["total"], "active": _STATS["active"], "errors": _STATS["errors"],
+            "avgMs": avg, "p95Ms": p95, "status": dict(_STATS["status"]),
+            "recent": list(_STATS["recent"])[:20],
+        }
+    return {
+        "ok": True,
+        "service": "chai-jbproxy",
+        "runtime": "python " + sys.version.split()[0],
+        "pid": os.getpid(),
+        "startedAt": int(_PROC_START * 1000),
+        "uptimeSec": int(time.time() - _PROC_START),
+        "cpuPercent": _cpu_percent(),
+        "cpuCount": os.cpu_count() or 0,
+        "load1": round(load[0], 2), "load5": round(load[1], 2), "load15": round(load[2], 2),
+        "memory": mem, "disk": disk, "requests": stats,
+        "now": int(time.time() * 1000),
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def send_response(self, code, message=None):
+        self._jb_status = code
+        super().send_response(code, message)
+
+    def do_GET(self):
+        t0 = time.time()
+        self._jb_status = 0
+        with _STATS_LOCK:
+            _STATS["active"] += 1
+        try:
+            return self._do_get()
+        finally:
+            with _STATS_LOCK:
+                _STATS["active"] = max(0, _STATS["active"] - 1)
+            if self._jb_status:
+                _stats_record("GET", getattr(self, "path", "") or "", self._jb_status, (time.time() - t0) * 1000.0)
+
+    def do_POST(self):
+        t0 = time.time()
+        self._jb_status = 0
+        with _STATS_LOCK:
+            _STATS["active"] += 1
+        try:
+            return self._do_post()
+        finally:
+            with _STATS_LOCK:
+                _STATS["active"] = max(0, _STATS["active"] - 1)
+            if self._jb_status:
+                _stats_record("POST", getattr(self, "path", "") or "", self._jb_status, (time.time() - t0) * 1000.0)
 
     def log_message(self, fmt, *args):
         sys.stderr.write("[jbproxy] %s - %s\n" % (self.address_string(), fmt % args))
@@ -1421,9 +1570,12 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         return json.loads(self.rfile.read(n).decode())
 
-    def do_GET(self):
+    def _do_get(self):
+        p0 = self.path.split("?")[0].rstrip("/")
         if self.path in ("/health", "/healthz"):
             return self._send_json({"ok": True})
+        if p0 == "/stats":
+            return self._send_json(build_stats())
         if self.path.rstrip("/") == "/v1/models":
             ids = [CFG.get("model")] + list(CFG.get("model_aliases") or [])
             seen, data = set(), []
@@ -1630,7 +1782,7 @@ class Handler(BaseHTTPRequestHandler):
         event = "response." + resp["status"]
         self._sse(event, {"type": event, "response": resp})
 
-    def do_POST(self):
+    def _do_post(self):
         try:
             body = self._read_body()
         except Exception as e:
