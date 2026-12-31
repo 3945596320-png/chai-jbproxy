@@ -1341,6 +1341,9 @@ def _stats_record(method, path, status, ms):
     p = (path or "").split("?")[0].rstrip("/") or "/"
     if p in _SKIP_STAT_PATHS:
         return
+    # 只统计 /v1/* API 请求，不把外部扫描（/.env 等 404）和健康检查算进去
+    if not p.startswith("/v1/"):
+        return
     with _STATS_LOCK:
         _STATS["total"] += 1
         if status >= 500:
@@ -1426,7 +1429,7 @@ def build_stats():
     with _STATS_LOCK:
         lats = sorted(_STATS["latencies"])
         avg = round(sum(lats) / len(lats), 1) if lats else 0.0
-        p95 = lats[min(len(lats) - 1, int(len(lats) * 0.95))] if lats else 0.0
+        p95 = round(lats[min(len(lats) - 1, int(len(lats) * 0.95))], 1) if lats else 0.0
         stats = {
             "total": _STATS["total"], "active": _STATS["active"], "errors": _STATS["errors"],
             "avgMs": avg, "p95Ms": p95, "status": dict(_STATS["status"]),
