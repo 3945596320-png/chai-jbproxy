@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+*.log
+/tmp/
+config.toml
+config.*.toml
+# config.json 由本项目提交（不含密钥，密钥走环境变量 FUJIANG_API_KEY）
+config.*.json
+!config.example.json
